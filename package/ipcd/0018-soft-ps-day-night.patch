@@ -1,0 +1,207 @@
+ipcd: vendor soft_ps day/night detection (no IR-LED peeking)
+
+Tested on a GNCC GC3 (board K301A0_V1.1, SmartSens SC2331), with the firmware
+built from this tree.
+
+The stock firmware never switches the IR LED off to check for daylight. It uses
+the ISP's own detector via ak_vpss_set_soft_ps_param / ak_vpss_get_soft_ps_level:
+under IR light the chroma distribution is flat, daylight restores it, so day and
+night are told apart with the LED left on. That removes the periodic ~5 s dark
+frame (the peek from 0008), which is what trips external motion detection.
+
+The 12 soft_ps parameters are the values stock anyka_ipc passes on this board,
+recovered from the vendor binary; the two SDK signatures were recovered from
+libplat_vpss.so. Opt-in via ir_softps=1 in ipcd.conf; default behaviour is
+unchanged, and if the SDK calls fail at init or during run, ir.c reverts to the
+LED-peek method on its own.
+
+Anti-oscillation: switching to night turns the IR LED on, which changes the very
+scene soft_ps measures, so near the threshold it can flap. Two guards (both
+tunable from ipcd.conf, no rebuild needed): ir_softps_confirm, a run of
+confirmations before switching, and ir_softps_hold_s, a lock-out after a switch
+so the LED's effect settles into the measurement. With hold_s=60, confirm=6 the
+5 s flapping at dusk is gone.
+
+diff --git a/src/ipcd/include/ipcd.h b/src/ipcd/include/ipcd.h
+index f2d4001..2c56d83 100644
+--- a/src/ipcd/include/ipcd.h
++++ b/src/ipcd/include/ipcd.h
+@@ -248,6 +248,9 @@ unsigned int ir_get_luma(void);
+  * which=1 reads/writes day_to_night_lum. */
+ void         ir_set_threshold(int which, unsigned int value);
+ void         ir_set_peek_interval(unsigned seconds);
++void         ir_set_softps(int enable);
++void         ir_set_softps_confirm(int polls);
++void         ir_set_softps_hold(int seconds);
+ extern int   g_rtsp_udp;           /* rtsp_server.c: allow RTP over UDP */
+ unsigned int ir_get_threshold(int which);
+ 
+diff --git a/src/ipcd/src/cfgfile.c b/src/ipcd/src/cfgfile.c
+index 4ac6950..508811c 100644
+--- a/src/ipcd/src/cfgfile.c
++++ b/src/ipcd/src/cfgfile.c
+@@ -175,6 +175,15 @@ int ipcd_cfg_load(struct capture_cfg *cfg)
+         else if (!strcmp(k, "ir_peek_s")) {
+             ir_set_peek_interval((unsigned)strtoul(v, NULL, 10));
+         }
++        else if (!strcmp(k, "ir_softps")) {
++            ir_set_softps(atoi(v));
++        }
++        else if (!strcmp(k, "ir_softps_confirm")) {
++            ir_set_softps_confirm(atoi(v));
++        }
++        else if (!strcmp(k, "ir_softps_hold_s")) {
++            ir_set_softps_hold(atoi(v));
++        }
+         else if (!strcmp(k, "rtsp_udp")) {
+             g_rtsp_udp = atoi(v) != 0;
+         }
+diff --git a/src/ipcd/src/ir.c b/src/ipcd/src/ir.c
+index 5fc0b49..bdd8890 100644
+--- a/src/ipcd/src/ir.c
++++ b/src/ipcd/src/ir.c
+@@ -238,6 +238,85 @@ static void hw_apply(int night)
+  * ir_peek_s in ipcd.conf. */
+ static unsigned peek_interval_polls = 600 * 1000 / IR_POLL_PERIOD_MS;
+ 
++/* ---------------------------------------------------------------- *
++ * soft_ps — vendor "software photosensor" day/night detection.
++ *
++ * The stock firmware does not peek by switching the IR LED off. It
++ * uses the ISP's own detector (ak_vpss_set_soft_ps_param /
++ * ak_vpss_get_soft_ps_level): with the IR LED on, pure IR light has a
++ * flat chroma distribution, daylight does not, so the ISP can tell day
++ * from night without ever touching the LED. That removes the periodic
++ * dark frame — the one that upsets motion detection.
++ *
++ * The 12 parameters below are the values the stock anyka_ipc passes on
++ * this exact board (SC2331), read out of the vendor binary. The struct
++ * is validated field-by-field by the SDK; these are the known-good set.
++ *
++ * Opt-in: off unless ir_softps = 1 is set in ipcd.conf, so the default
++ * behaviour is unchanged. If the SDK call ever fails, ir.c falls back
++ * to the LED-peek method on its own, so this can never do worse.
++ *
++ * Signatures recovered from libplat_vpss.so:
++ *   int ak_vpss_set_soft_ps_param(int dev, const void *param12);
++ *   int ak_vpss_get_soft_ps_level(int dev, int chan, int *level);
++ * Both return 0 on success; level is 0 for day, non-zero for night. */
++extern int ak_vpss_set_soft_ps_param(int dev_id, const void *param);
++extern int ak_vpss_get_soft_ps_level(int dev_id, int chan, int *level);
++
++static const int SOFT_PS_PARAM[12] = {
++    8249440, 2500376, 2000, 6000, 10, 10, 10, 2000, 1024, 0, 1024, 0
++};
++
++static int  g_softps_want = 0;   /* ir_softps from ipcd.conf           */
++static int  g_softps_ok   = 0;   /* set_param succeeded, use it        */
++
++/* Anti-oscillation. Switching to night turns the IR LED on, which changes the
++ * very scene soft_ps measures, so near the threshold it can flip back at once.
++ * Two guards break that feedback loop:
++ *   - confirm: the new level must hold this many polls before we switch;
++ *   - hold:    after a switch, ignore further changes for this long, so the
++ *              IR LED's effect settles into the measurement before we react.
++ * Both are tunable from ipcd.conf (ir_softps_confirm, ir_softps_hold_s) so no
++ * rebuild is needed to retune. */
++static int  g_softps_confirm   = 6;    /* polls (~3 s at 500 ms)          */
++static int  g_softps_hold_s    = 60;   /* min seconds between switches     */
++
++void ir_set_softps(int enable)
++{
++    g_softps_want = enable ? 1 : 0;
++    fprintf(stderr, "[ir] softps request -> %d\n", g_softps_want);
++}
++
++void ir_set_softps_confirm(int polls)
++{
++    if (polls < 1)  polls = 1;
++    if (polls > 120) polls = 120;
++    g_softps_confirm = polls;
++    fprintf(stderr, "[ir] softps confirm -> %d polls\n", g_softps_confirm);
++}
++
++void ir_set_softps_hold(int seconds)
++{
++    if (seconds < 0)    seconds = 0;
++    if (seconds > 3600) seconds = 3600;
++    g_softps_hold_s = seconds;
++    fprintf(stderr, "[ir] softps hold -> %d s\n", g_softps_hold_s);
++}
++
++/* Initialise the vendor detector. Returns 1 if soft_ps is usable. */
++static int softps_init(void)
++{
++    if (!g_softps_want) return 0;
++    int rc = ak_vpss_set_soft_ps_param(0, SOFT_PS_PARAM);
++    if (rc != 0) {
++        fprintf(stderr, "[ir] softps: set_param rc=%d, falling back to peek\n", rc);
++        return 0;
++    }
++    fprintf(stderr, "[ir] softps: vendor day/night detector active, "
++                    "no more LED peeking\n");
++    return 1;
++}
++
+ void ir_set_peek_interval(unsigned seconds)
+ {
+     if (seconds < 30) seconds = 30;
+@@ -256,6 +335,11 @@ static void *poll_thread(void *arg)
+     int peek_wait  = 0;   /* polls since last peek */
+     int peek_phase = 0;   /* 0 = LED on; >0 = polls since LED off */
+ 
++    g_softps_ok = softps_init();   /* capture pipeline is up by now */
++    int softps_err   = 0;          /* consecutive get_level failures */
++    int softps_cfm   = 0;          /* consecutive readings != current */
++    int softps_hold  = 0;          /* polls remaining in lock-out      */
++
+     while (I.poll_run) {
+         /* Sleep first so the AE has time to settle after capture
+          * starts; without this the first few luma reads are noise. */
+@@ -263,6 +347,46 @@ static void *poll_thread(void *arg)
+             usleep(100 * 1000);
+         if (!I.poll_run) break;
+ 
++        /* soft_ps path: ask the ISP, never touch the LED to measure.
++         * On repeated failure, drop to the peek method below. */
++        if (g_softps_ok) {
++            pthread_mutex_lock(&I.mtx);
++            ir_mode_t mode   = I.mode;
++            int       my_lvl = I.cur_level;
++            pthread_mutex_unlock(&I.mtx);
++            if (mode != IR_MODE_AUTO) { softps_cfm = 0; softps_hold = 0; continue; }
++
++            int lvl = 0;
++            if (ak_vpss_get_soft_ps_level(0, 0, &lvl) != 0) {
++                if (++softps_err >= 10) {
++                    fprintf(stderr, "[ir] softps: get_level failing, "
++                                    "reverting to LED peek\n");
++                    g_softps_ok = 0;
++                }
++                continue;
++            }
++            softps_err = 0;
++            lvl = lvl ? 1 : 0;
++
++            /* Lock-out after a switch: let the IR LED's effect settle into
++             * the measurement before reacting again. Breaks the 5 s flap. */
++            if (softps_hold > 0) { softps_hold--; softps_cfm = 0; continue; }
++
++            if (lvl == my_lvl) { softps_cfm = 0; continue; }   /* agrees */
++
++            /* Disagrees: require a run of confirmations before switching. */
++            if (++softps_cfm < g_softps_confirm) continue;
++            softps_cfm = 0;
++            fprintf(stderr, "[ir] softps level transition: %s -> %s\n",
++                    my_lvl ? "night" : "day", lvl ? "night" : "day");
++            pthread_mutex_lock(&I.mtx);
++            I.cur_level = lvl;
++            pthread_mutex_unlock(&I.mtx);
++            hw_apply(lvl);
++            softps_hold = g_softps_hold_s * 1000 / IR_POLL_PERIOD_MS;
++            continue;
++        }
++
+         int lumi = 0;
+         if (ak_vpss_get_cur_lumi(0, &lumi) != 0) continue;
+ 

@@ -1,0 +1,21 @@
+ipcd: enable the microphone by default
+
+Reverses 0003 for builds that want audio out of the box: the RTSP stream carries
+a G.711 audio track with no config change. Still switchable with
+audio_in_enable=0. Tested working on a GNCC GC3 (mic captures; the stream has
+audio in VLC). Note: the speaker/AO path (ak_ao_open) still returns 0x6000005 on
+the GC3 — two-way talk untested — but mic-in is fine.
+
+diff --git a/src/ipcd/src/audio_in.c b/src/ipcd/src/audio_in.c
+index ee90f09..3d0859a 100644
+--- a/src/ipcd/src/audio_in.c
++++ b/src/ipcd/src/audio_in.c
+@@ -285,7 +285,7 @@ static void chain_stop_locked(void);
+ /* Master enable. Set to 0 via /api/config to disable mic entirely
+  * (audio is then absent from the RTSP SDP — clients see video
+  * only). Also useful for privacy. Default 1. */
+-static int g_audio_in_enable = 0;
++static int g_audio_in_enable = 1;
+ 
+ void audio_in_set_enable(int enable)
+ {
